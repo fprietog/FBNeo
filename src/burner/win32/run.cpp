@@ -9,7 +9,6 @@ int bAlwaysDrawFrames = 0;
 bool bShowFrameTime = false;					// Show frame time (ms) with the fps display
 
 static bool bShowFPS = false;
-static unsigned int nDoFPS = 0;
 
 static bool bMute = false;
 static int nOldAudVolume;
@@ -30,6 +29,7 @@ static bool bAppDoRewind = 0;
 
 static int nFastSpeed = 6;
 static void DisplayFPSInit(bool display); // forward
+static void DisplayFPSResync(); // forward
 
 // in FFWD, the avi-writer still needs to write all frames (skipped or not)
 #define FFWD_GHOST_FRAME 0x8000
@@ -87,10 +87,10 @@ static void CheckSystemMacros() // These are the Pause / FFWD macros added to th
 		int bPrevAppDoFast = bAppDoFast;
 		if (macroSystemFFWD) {
 			bAppDoFast = 1; prevFFWD = 1;
-			if (!bPrevAppDoFast) DisplayFPSInit(true); // resync fps display
+			if (!bPrevAppDoFast) DisplayFPSResync(); // resync fps display
 		} else if (prevFFWD) {
 			bAppDoFast = 0; prevFFWD = 0;
-			if (bPrevAppDoFast) DisplayFPSInit(true); // resync fps display
+			if (bPrevAppDoFast) DisplayFPSResync(); // resync fps display
 		}
 
 		// Frame
@@ -174,8 +174,43 @@ static int GetInput(bool bCopy)
 	return 0;
 }
 
-static LARGE_INTEGER qpcFreq, qpcLast;
-static UINT32 nLastEmu;
+// fps display
+// normal speed: counts presents and times them when they happen (after VidPaint), so it matches
+//               what's on screen. Emulation itself runs in bursts (driven by the audio engine).
+// ffwd:         counts emulated frames (presents aren't paced in ffwd)
+// fps = frames over the last ~4 seconds of history (timestamps taken on real frames), shown
+// once per second. Over a single second, a whole number of frames is +-1 frame (~1.7%), which
+// e.g. makes a 59.2hz game on a 60hz vsync'd display read 59 or 60.
+static LARGE_INTEGER qpcFreq, qpcLast;		// qpcLast: last time the display was updated
+static UINT32 nFramesPresented = 0;			// presents counted while the fps display is on
+static bool bFPSWindowStart = true;			// next sample restarts the history
+static bool bFPSWindowFast = false;			// history holds ffwd (emulated frames) samples
+static bool bFPSFirstUpdate = true;			// first update after a restart comes sooner (0.5s)
+
+// at normal speed the history is seeded with FPS_HISTORY_SECS of frames at the game's configured
+// rate, so readings always span the full history. With vsync, presents land on whole refreshes and
+// a short history is +-1 refresh off: 0.5s of a 59.18hz game on a 60hz display would read 58.00
+// (29 presents), then climb as the history grows. The seed ages out as real frames come in.
+// (ffwd isn't seeded: its rate isn't known, and at hundreds of fps +-1 frame doesn't matter)
+#define FPS_FIRST_UPDATE_MS			500
+
+// last readout at normal speed, put back on screen when leaving ffwd (instead of leaving the
+// ffwd number up until the first new reading)
+static TCHAR szFPSLastNormal[32] = _T("");
+static INT32 nFPSLastNormalColour = 0;
+
+// after ffwd / pause / stall, skip a few frames while things settle, then restart the
+// measurement once. The last readout stays on screen until a fresh one is ready.
+#define FPS_SETTLE_FRAMES	5
+static INT32 nFPSSettle = 0;
+static LONGLONG nFPSLastCall = 0;			// stall detection: last RunFrame() call, or end of its emulation
+
+#define FPS_HISTORY_SIZE	512				// enough for 4s at normal speed (ffwd just gets a shorter span)
+#define FPS_HISTORY_SECS	4
+static LONGLONG nFPSHistTime[FPS_HISTORY_SIZE];
+static UINT32 nFPSHistCount[FPS_HISTORY_SIZE];
+static INT32 nFPSHistHead = 0;				// next slot to write
+static INT32 nFPSHistSize = 0;				// valid entries
 
 // Frame time: how long the emulation part of RunFrame() took (input, driver frame + render, rewind)
 // Measured over the same window as the fps display: average and worst frame
@@ -219,64 +254,137 @@ static void PrintFPS(double fps)
 		s[31] = 0;
 
 		VidSNewShortMsg(s, nColour, 480, 0);
+
+		if (!bAppDoFast) {
+			_tcscpy(szFPSLastNormal, s);
+			nFPSLastNormalColour = nColour;
+		}
 	}
 }
 
-static void DisplayFPSInit(bool display)
+// restart the measurement: the next present (or ffwd frame) starts the history
+static void DisplayFPSRestart()
 {
 	FrameTimeReset();
+	QueryPerformanceFrequency(&qpcFreq);
+	QueryPerformanceCounter(&qpcLast);
+	bFPSWindowStart = true;
+}
+
+// fps display turned on / emulation (re)started: show the nominal fps until measured
+static void DisplayFPSInit(bool display)
+{
+	nFPSSettle = 0;
+	szFPSLastNormal[0] = 0;
+	DisplayFPSRestart();
 
 	if (display) {
 		const double fps = nBurnFPS / 100.0;
 		PrintFPS(fps);
 	}
-
-	nDoFPS = 0;
-	QueryPerformanceFrequency(&qpcFreq);
-	QueryPerformanceCounter(&qpcLast);
-	nLastEmu = nFramesEmulated;
 }
 
-static void DisplayFPS()
+// speed changed (ffwd, pause, stall): let it settle, keep showing the last readout
+static void DisplayFPSResync()
+{
+	nFPSSettle = FPS_SETTLE_FRAMES;
+
+	// leaving ffwd: show the last normal speed readout until a new one is ready
+	if (!bAppDoFast && bFPSWindowFast && bShowFPS && bDrvOkay && szFPSLastNormal[0]) {
+		VidSNewShortMsg(szFPSLastNormal, nFPSLastNormalColour, 480, 0);
+	}
+}
+
+// nCount: nFramesPresented (normal) or nFramesEmulated (ffwd), sampled at the moment it changed
+static void DisplayFPS(UINT32 nCount, bool bFast)
 {
 	LARGE_INTEGER now;
 	QueryPerformanceCounter(&now);
-	double dt = (double)(now.QuadPart - qpcLast.QuadPart) / qpcFreq.QuadPart;
-	if (dt < 1.0) return; // update once per second
 
-	double fps = (nFramesEmulated - nLastEmu) / dt;
+	if (nFPSSettle > 0) return;				// settling, see DisplayFPSCheckState()
+
+	if (bFPSWindowStart || bFast != bFPSWindowFast) {
+		// start the history on a real frame, never mix counters
+		bFPSWindowStart = false;
+		bFPSWindowFast = bFast;
+		bFPSFirstUpdate = true;
+		nFPSHistHead = 0;
+		nFPSHistSize = 0;
+		FrameTimeReset();
+		qpcLast = now;
+
+		if (!bFast && nBurnFPS > 0) {
+			// seed: FPS_HISTORY_SECS of frames at the configured rate, ending just before this one
+			// (counts are unsigned, so going "below zero" wraps and the differences still work)
+			INT32 nSeed = nBurnFPS * FPS_HISTORY_SECS / 100;
+			if (nSeed > FPS_HISTORY_SIZE - 1) nSeed = FPS_HISTORY_SIZE - 1;
+
+			for (INT32 i = nSeed; i > 0; i--) {
+				nFPSHistTime[nFPSHistHead] = now.QuadPart - (LONGLONG)((double)qpcFreq.QuadPart * i * 100 / nBurnFPS);
+				nFPSHistCount[nFPSHistHead] = nCount - i;
+				nFPSHistHead++;
+				nFPSHistSize++;
+			}
+		}
+	}
+
+	// add this frame to the history
+	nFPSHistTime[nFPSHistHead] = now.QuadPart;
+	nFPSHistCount[nFPSHistHead] = nCount;
+	nFPSHistHead = (nFPSHistHead + 1) % FPS_HISTORY_SIZE;
+	if (nFPSHistSize < FPS_HISTORY_SIZE) nFPSHistSize++;
+
+	// drop entries older than the history span (keep at least 2)
+	const LONGLONG nSpan = qpcFreq.QuadPart * FPS_HISTORY_SECS;
+	INT32 nOldest = (nFPSHistHead - nFPSHistSize + FPS_HISTORY_SIZE) % FPS_HISTORY_SIZE;
+	while (nFPSHistSize > 2 && (now.QuadPart - nFPSHistTime[nOldest]) > nSpan) {
+		nOldest = (nOldest + 1) % FPS_HISTORY_SIZE;
+		nFPSHistSize--;
+	}
+
+	// update once per second (the first one after a restart: see FPS_FIRST_UPDATE_MS)
+	const LONGLONG nFirst = qpcFreq.QuadPart * FPS_FIRST_UPDATE_MS / 1000;
+	const LONGLONG nUpdate = bFPSFirstUpdate ? nFirst : qpcFreq.QuadPart;
+	if ((now.QuadPart - qpcLast.QuadPart) < nUpdate) return;
+	if (nFPSHistSize < 2) return;
+
+	const double dt = (double)(now.QuadPart - nFPSHistTime[nOldest]) / qpcFreq.QuadPart;
+	if (dt <= 0.0) return;
+
+	double fps = (nCount - nFPSHistCount[nOldest]) / dt;
 
 	PrintFPS(fps);
 	FrameTimeReset();
 
+	bFPSFirstUpdate = false;
 	qpcLast = now;
-	nLastEmu = nFramesEmulated;
 }
 
 static void DisplayFPSCheckState()
 {
 	static int bLastFast = -1, bLastPause = -1;
-	static LONGLONG nLastCall = 0;
-	static int timer = 0;
 
 	LARGE_INTEGER now;
 	QueryPerformanceCounter(&now);
 
 	// frame normally runs every ~16.67ms (at 60hz)
 	// a gap over 100ms means something blocked the loop: menu, window drag, dialog, loading...
-	const bool bStalled = nLastCall && qpcFreq.QuadPart &&
-	                      (now.QuadPart - nLastCall) > qpcFreq.QuadPart / 10;
-	nLastCall = now.QuadPart;
+	// the gap is measured from the end of the previous frame's emulation, so a slow (lag) frame
+	// doesn't count as a stall - that would reset the readout and hide the very spike it shows
+	const bool bStalled = nFPSLastCall && qpcFreq.QuadPart &&
+	                      (now.QuadPart - nFPSLastCall) > qpcFreq.QuadPart / 10;
+	nFPSLastCall = now.QuadPart;
 
 	if (bStalled || bAppDoFast != bLastFast || bRunPause != bLastPause) {
-		timer = 30;
+		DisplayFPSResync();
 		bLastFast  = bAppDoFast;
 		bLastPause = bRunPause;
 	}
-	if (timer > 0) {
-		// it takes a few frames to stabilize...
-		timer--;
-		DisplayFPSInit(true);
+	if (nFPSSettle > 0) {
+		// it takes a few frames to stabilize, then measure from scratch
+		if (--nFPSSettle == 0) {
+			DisplayFPSRestart();
+		}
 	}
 }
 
@@ -378,6 +486,10 @@ int RunFrame(int bDraw, int bPause)
 	if (bPrevDraw && !bPause) {
 		RunPacePresent();
 		VidPaint(0);							// paint the screen (no need to validate)
+
+		if (bShowFPS && !bAppDoFast) {
+			DisplayFPS(++nFramesPresented, false);	// time it at the present, like RivaTuner etc.
+		}
 
 		if (!nVidFullscreen && bVidDWMSync)     // Sync to DWM (Win7+, windowed)
 			SuperWaitVBlank();
@@ -485,17 +597,15 @@ int RunFrame(int bDraw, int bPause)
 			StateRewindDoFrame(macroSystemRewind || bAppDoRewind, macroSystemRewindCancel, bRunPause);
 		}
 
-		if (bFrameTiming) {
+		if (bShowFPS) {
 			LARGE_INTEGER qpcFrameEnd;
 			QueryPerformanceCounter(&qpcFrameEnd);
-			FrameTimeAdd(qpcFrameEnd.QuadPart - qpcFrameStart.QuadPart);
+			if (bFrameTiming) FrameTimeAdd(qpcFrameEnd.QuadPart - qpcFrameStart.QuadPart);
+			nFPSLastCall = qpcFrameEnd.QuadPart;	// stall detection starts from here
 		}
 
-		if (bShowFPS) {
-			if (nDoFPS < nFramesRendered) {
-				DisplayFPS();
-				nDoFPS = nFramesRendered + ((bAppDoFast) ? 15 : 30);
-			}
+		if (bShowFPS && bAppDoFast) {
+			DisplayFPS(nFramesEmulated, true);
 		}
 
 		FBA_LuaFrameBoundary();
@@ -787,7 +897,7 @@ static void RunHandleHotkey(INT32 nAction, MSG* pMsg)
 			}
 
 			if (bOldAppDoFast != bAppDoFast) {
-				DisplayFPSInit(true); // resync fps display
+				DisplayFPSResync(); // resync fps display
 			}
 			break;
 		}
@@ -1012,7 +1122,7 @@ int RunMessageLoop()
 								bAppDoFast = 0;
 							bAppDoFasttoggled = 0;
 							if (bOldAppDoFast != bAppDoFast) {
-								DisplayFPSInit(true); // resync fps display
+								DisplayFPSResync(); // resync fps display
 							}
 						}
 					}
